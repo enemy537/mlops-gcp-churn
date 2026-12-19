@@ -1,0 +1,9 @@
+# mlflow-skinny: client + model loading without the server/UI deps (smaller image, fewer CVEs)
+mlflow-skinny==2.22.0
+scikit-learn==1.6.1
+pandas==2.2.3
+pyarrow>=16
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+httpx==0.28.1
+prometheus-client==0.21.1

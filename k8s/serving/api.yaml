@@ -1,0 +1,220 @@
+# One image, three tracks. stable = champion; canary + shadow = challenger.
+# canary/shadow start at 0 replicas: scripts/rollout.sh turns them on when a challenger exists.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: churn-api
+  namespace: serving
+  annotations:
+    iam.gke.io/gcp-service-account: ${SERVING_GSA}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: churn-api-stable
+  namespace: serving
+  labels: {app: churn-api, track: stable}
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}  # never drop below desired capacity
+  selector:
+    matchLabels: {app: churn-api, track: stable}
+  template:
+    metadata:
+      labels: {app: churn-api, track: stable}
+    spec:
+      serviceAccountName: churn-api
+      nodeSelector: {pool: general}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: api
+          image: ${REGISTRY}/serving:${IMAGE_TAG}
+          env:
+            - {name: MLFLOW_TRACKING_URI, value: "http://mlflow.mlops.svc.cluster.local:5000"}
+            - {name: MODEL_NAME, value: churn-classifier}
+            - {name: MODEL_ALIAS, value: champion}
+            - {name: ROLE, value: stable}
+            - {name: RELOAD_INTERVAL_S, value: "30"}
+            - {name: SHADOW_URL, value: ""}  # set by scripts/rollout.sh shadow-on
+          ports:
+            - {name: http, containerPort: 8080}
+          startupProbe:          # model download can take a while; don't let liveness kill it
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:        # out of the load balancer until a model is loaded
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:         # only "is the process alive", never "is the registry up"
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 15
+          lifecycle:
+            preStop:             # let the LB stop sending traffic before the process exits
+              sleep: {seconds: 5}
+          resources:
+            requests: {cpu: 250m, memory: 384Mi}
+            limits: {memory: 768Mi}   # memory limit yes, CPU limit no (avoids CFS throttling)
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}  # mlflow downloads model artifacts here
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: churn-api-stable
+  namespace: serving
+  labels: {app: churn-api, track: stable}
+spec:
+  selector: {app: churn-api, track: stable}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: churn-api-canary
+  namespace: serving
+  labels: {app: churn-api, track: canary}
+spec:
+  replicas: 0
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}  # never drop below desired capacity
+  selector:
+    matchLabels: {app: churn-api, track: canary}
+  template:
+    metadata:
+      labels: {app: churn-api, track: canary}
+    spec:
+      serviceAccountName: churn-api
+      nodeSelector: {pool: general}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: api
+          image: ${REGISTRY}/serving:${IMAGE_TAG}
+          env:
+            - {name: MLFLOW_TRACKING_URI, value: "http://mlflow.mlops.svc.cluster.local:5000"}
+            - {name: MODEL_NAME, value: churn-classifier}
+            - {name: MODEL_ALIAS, value: challenger}
+            - {name: ROLE, value: canary}
+            - {name: RELOAD_INTERVAL_S, value: "30"}
+          ports:
+            - {name: http, containerPort: 8080}
+          startupProbe:          # model download can take a while; don't let liveness kill it
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:        # out of the load balancer until a model is loaded
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:         # only "is the process alive", never "is the registry up"
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 15
+          lifecycle:
+            preStop:             # let the LB stop sending traffic before the process exits
+              sleep: {seconds: 5}
+          resources:
+            requests: {cpu: 250m, memory: 384Mi}
+            limits: {memory: 768Mi}   # memory limit yes, CPU limit no (avoids CFS throttling)
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}  # mlflow downloads model artifacts here
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: churn-api-canary
+  namespace: serving
+  labels: {app: churn-api, track: canary}
+spec:
+  selector: {app: churn-api, track: canary}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: churn-api-shadow
+  namespace: serving
+  labels: {app: churn-api, track: shadow}
+spec:
+  replicas: 0
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}  # never drop below desired capacity
+  selector:
+    matchLabels: {app: churn-api, track: shadow}
+  template:
+    metadata:
+      labels: {app: churn-api, track: shadow}
+    spec:
+      serviceAccountName: churn-api
+      nodeSelector: {pool: general}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: api
+          image: ${REGISTRY}/serving:${IMAGE_TAG}
+          env:
+            - {name: MLFLOW_TRACKING_URI, value: "http://mlflow.mlops.svc.cluster.local:5000"}
+            - {name: MODEL_NAME, value: churn-classifier}
+            - {name: MODEL_ALIAS, value: challenger}
+            - {name: ROLE, value: shadow}
+            - {name: RELOAD_INTERVAL_S, value: "30"}
+          ports:
+            - {name: http, containerPort: 8080}
+          startupProbe:          # model download can take a while; don't let liveness kill it
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:        # out of the load balancer until a model is loaded
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:         # only "is the process alive", never "is the registry up"
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 15
+          lifecycle:
+            preStop:             # let the LB stop sending traffic before the process exits
+              sleep: {seconds: 5}
+          resources:
+            requests: {cpu: 250m, memory: 384Mi}
+            limits: {memory: 768Mi}   # memory limit yes, CPU limit no (avoids CFS throttling)
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}  # mlflow downloads model artifacts here
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: churn-api-shadow
+  namespace: serving
+  labels: {app: churn-api, track: shadow}
+spec:
+  selector: {app: churn-api, track: shadow}
+  ports:
+    - {name: http, port: 8080, targetPort: http}

@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mlops
+  labels: {team: ml-platform}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: serving
+  labels: {team: ml-platform}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: airflow
+  labels: {team: ml-platform}
+---
+# KSA used by pipeline pods (KubernetesPodOperator). Bound to the trainer GSA.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: trainer
+  namespace: airflow
+  annotations:
+    iam.gke.io/gcp-service-account: ${TRAINER_GSA}

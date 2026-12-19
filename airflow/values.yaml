@@ -1,0 +1,66 @@
+# Apache Airflow official Helm chart, course-sized.
+#   helm repo add apache-airflow https://airflow.apache.org
+#   helm upgrade --install airflow apache-airflow/airflow -n airflow \
+#     --version 1.16.0 -f airflow/values.yaml \
+#     --set dags.gitSync.repo=https://github.com/<you>/mlops-gcp-churn.git
+# Pinned chart 1.16.0 -> Airflow 2.10.5. Airflow 3 works too (chart >= 1.17) with minor DAG import changes.
+
+executor: KubernetesExecutor   # each task = its own pod; no Celery workers idling
+
+# The DAG code lives in your Git repo; a git-sync sidecar pulls it every 60s.
+dags:
+  persistence:
+    enabled: false
+  gitSync:
+    enabled: true
+    repo: https://github.com/CHANGE_ME/mlops-gcp-churn.git
+    branch: main
+    subPath: airflow/dags
+    period: 60s
+
+# Static infrastructure facts as env-var Variables (AIRFLOW_VAR_<NAME>; they win over the DB).
+# trainer_image is NOT here on purpose: CD updates it in the metadata DB on every release
+#   kubectl -n airflow exec deploy/airflow-scheduler -- airflow variables set trainer_image <img>
+env:
+  - {name: AIRFLOW_VAR_DATA_BUCKET, value: CHANGE_ME}        # terraform output data_bucket
+  - {name: AIRFLOW_VAR_PREDICTIONS_TABLE, value: CHANGE_ME}  # terraform output predictions_table
+  - {name: AIRFLOW_VAR_MLFLOW_URI, value: "http://mlflow.mlops.svc.cluster.local:5000"}
+
+# Built-in Postgres for Airflow metadata is fine here; use Cloud SQL in production.
+postgresql:
+  enabled: true
+  primary:
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+
+webserver:
+  defaultUser:
+    enabled: true
+    username: admin
+    password: admin       # course only. Port-forward, never expose this publicly.
+  resources:
+    requests: {cpu: 200m, memory: 1Gi}
+
+scheduler:
+  resources:
+    requests: {cpu: 300m, memory: 768Mi}
+
+triggerer:
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+
+statsd:
+  enabled: false
+
+redis:
+  enabled: false          # not needed with KubernetesExecutor
+
+nodeSelector:
+  pool: general
+
+config:
+  core:
+    load_examples: "False"
+  kubernetes_executor:
+    delete_worker_pods: "True"
+    delete_worker_pods_on_failure: "False"   # keep failed pods around to debug

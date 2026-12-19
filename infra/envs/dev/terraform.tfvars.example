@@ -1,0 +1,9 @@
+project_id  = "your-project-id"
+github_repo = "enemy537/mlops-gcp-churn"
+
+# region = "us-central1"
+# zone   = "us-central1-a"
+# authorized_networks = ["<your-public-ip>/32"]
+# billing_account = "XXXXXX-XXXXXX-XXXXXX"
+# budget_currency = "BRL"
+# monthly_budget  = 500

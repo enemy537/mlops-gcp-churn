@@ -1,0 +1,13 @@
+.git
+.venv
+**/__pycache__
+data
+mlruns
+infra
+k8s
+airflow
+.github
+tests
+*.md
+!README.md
+.k8s.env

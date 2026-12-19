@@ -1,0 +1,102 @@
+# Release: build -> push -> code canary (10%) -> manual approval -> promote.
+# Repository variables (Settings > Secrets and variables > Actions > Variables):
+#   WIF_PROVIDER        terraform output -raw wif_provider
+#   CI_SERVICE_ACCOUNT  terraform output -raw ci_service_account
+#   GKE_CLUSTER, GKE_LOCATION
+#   K8S_ENV             contents of .k8s.env  (gh variable set K8S_ENV < .k8s.env)
+# Environment "production" with required reviewers = the human gate before promotion.
+name: cd
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "serving/**", "docker/**", "k8s/**", "pyproject.toml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # lets the job request a GitHub OIDC token for Workload Identity Federation
+
+concurrency:
+  group: cd
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [trainer, serving, mlflow]
+    steps:
+      - uses: actions/checkout@v4
+      - id: env
+        run: |
+          echo "${{ vars.K8S_ENV }}" > .k8s.env
+          echo "registry=$(grep ^REGISTRY= .k8s.env | cut -d= -f2)" >> "$GITHUB_OUTPUT"
+          echo "region=$(grep ^REGION= .k8s.env | cut -d= -f2)" >> "$GITHUB_OUTPUT"
+          echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CI_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - run: gcloud auth configure-docker ${{ steps.env.outputs.region }}-docker.pkg.dev --quiet
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/${{ matrix.image }}.Dockerfile
+          push: true
+          tags: ${{ steps.env.outputs.registry }}/${{ matrix.image }}:${{ steps.env.outputs.tag }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            IMAGE=${{ steps.env.outputs.registry }}/${{ matrix.image }}:${{ steps.env.outputs.tag }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+          provenance: true   # SLSA provenance attestation attached to the image
+
+  canary:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "${{ vars.K8S_ENV }}" > .k8s.env && echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CI_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER }}
+          location: ${{ vars.GKE_LOCATION }}
+      - name: pipeline image for the next Airflow runs
+        run: |
+          REGISTRY=$(grep ^REGISTRY= .k8s.env | cut -d= -f2)
+          kubectl -n airflow exec deploy/airflow-scheduler -- \
+            airflow variables set trainer_image "$REGISTRY/trainer:$TAG"
+      - run: scripts/rollout.sh code-canary "$TAG" 10
+      - name: smoke test the canary through the load balancer
+        run: |
+          IP=$(kubectl -n serving get gateway churn-gateway -o jsonpath='{.status.addresses[0].value}')
+          curl -fsS -H "x-track: canary" "http://$IP/readyz"
+          curl -fsS -H "x-track: canary" -H "content-type: application/json" "http://$IP/predict" \
+            -d '{"instances":[{"tenure_months":3,"monthly_charges":150,"total_charges":450,"num_lines":1,"support_calls":4,"data_usage_gb":20,"age":30,"contract":"month_to_month","internet_service":"fiber","payment_method":"bank_slip","region":"south"}]}'
+      - name: abort on failure
+        if: failure()
+        run: scripts/rollout.sh code-abort
+
+  promote:
+    needs: canary
+    runs-on: ubuntu-latest
+    environment: production   # required reviewers -> a human looks at canary metrics first
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "${{ vars.K8S_ENV }}" > .k8s.env && echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CI_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER }}
+          location: ${{ vars.GKE_LOCATION }}
+      - run: scripts/rollout.sh code-promote "$TAG"

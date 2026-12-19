@@ -1,0 +1,85 @@
+# MLflow tracking server + model registry.
+#   backend store  : Cloud SQL Postgres, reached through the Cloud SQL Auth Proxy sidecar
+#   artifact store : GCS, proxied by the server (--serve-artifacts) so clients need no GCS IAM
+# Prerequisite (once): the DB password from Secret Manager into a k8s Secret
+#   kubectl -n mlops create secret generic mlflow-db \
+#     --from-literal=password="$(gcloud secrets versions access latest --secret=mlflow-db-password)"
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mlflow
+  namespace: mlops
+  annotations:
+    iam.gke.io/gcp-service-account: ${MLFLOW_GSA}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow
+  namespace: mlops
+  labels: {app: mlflow}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mlflow}
+  template:
+    metadata:
+      labels: {app: mlflow}
+    spec:
+      serviceAccountName: mlflow
+      nodeSelector: {pool: general}
+      initContainers:
+        # Native sidecar (restartPolicy: Always): starts before mlflow, stops after it.
+        - name: cloud-sql-proxy
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.14.1
+          restartPolicy: Always
+          args:
+            - --structured-logs
+            - --port=5432
+            - --health-check
+            - --http-address=0.0.0.0
+            - ${SQL_CONNECTION_NAME}
+          startupProbe:
+            httpGet: {path: /startup, port: 9090}
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+          securityContext: {runAsNonRoot: true, allowPrivilegeEscalation: false}
+      containers:
+        - name: mlflow
+          image: ${REGISTRY}/mlflow:${IMAGE_TAG}
+          args:
+            - --host=0.0.0.0
+            - --port=5000
+            - --workers=2
+            - --backend-store-uri=postgresql://mlflow:$(DB_PASSWORD)@127.0.0.1:5432/mlflow
+            - --artifacts-destination=gs://${MLFLOW_BUCKET}/artifacts
+            - --serve-artifacts
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mlflow-db, key: password}
+          ports:
+            - {name: http, containerPort: 5000}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 250m, memory: 768Mi}
+            limits: {memory: 1536Mi}
+          securityContext: {runAsNonRoot: true, allowPrivilegeEscalation: false}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+  namespace: mlops
+spec:
+  selector: {app: mlflow}
+  ports:
+    - {name: http, port: 5000, targetPort: http}

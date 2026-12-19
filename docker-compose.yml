@@ -1,0 +1,35 @@
+# Local stack for modules 1, 4 and 5: same images as GKE, local storage instead of GCS/Cloud SQL.
+#   docker compose up -d mlflow
+#   docker compose run --rm trainer generate --out /data/raw/d1.parquet
+#   ... (see Makefile `local-*` targets)
+services:
+  mlflow:
+    build: {context: ., dockerfile: docker/mlflow.Dockerfile}
+    command: >
+      --host 0.0.0.0 --port 5000
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --artifacts-destination /mlflow/artifacts --serve-artifacts
+    volumes: [mlflow:/mlflow]
+    ports: ["5050:5000"]   # 5000 is taken by AirPlay Receiver on macOS
+    user: root
+
+  trainer:
+    build: {context: ., dockerfile: docker/trainer.Dockerfile}
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    volumes: [./data:/data]
+    user: root
+    profiles: [jobs]
+
+  api:
+    build: {context: ., dockerfile: docker/serving.Dockerfile}
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_ALIAS: champion
+      ROLE: stable
+      RELOAD_INTERVAL_S: "10"
+    ports: ["8080:8080"]
+    depends_on: [mlflow]
+
+volumes:
+  mlflow: {}

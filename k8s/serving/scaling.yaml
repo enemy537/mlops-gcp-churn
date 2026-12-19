@@ -1,0 +1,40 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: churn-api-stable
+  namespace: serving
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: churn-api-stable}
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 60}  # % of the CPU *request*
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300   # avoid flapping after a burst
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: churn-api-stable
+  namespace: serving
+spec:
+  minAvailable: 1        # node upgrades / spot drains never take all stable pods at once
+  selector:
+    matchLabels: {app: churn-api, track: stable}
+---
+# Google Managed Prometheus scrapes /metrics from every churn-api pod (all tracks),
+# so stable vs canary vs shadow can be compared on the same dashboard (label: role).
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: churn-api
+  namespace: serving
+spec:
+  selector:
+    matchLabels: {app: churn-api}
+  endpoints:
+    - {port: http, path: /metrics, interval: 30s}
